@@ -9,6 +9,7 @@ import { MediaStore, imageSegments, feedingLabel } from './media.mjs';
 import { PokeController, pokeNotice } from './pokes.mjs';
 import { allowedChat, chatKey, normalizedChat } from './chats.mjs';
 import { ChatMemory } from './memory.mjs';
+import { outboundText } from './reply-text-guard.mjs';
 import {SocialEngine} from './social.mjs';
 import {UsageBudget} from './budget.mjs';
 import {PersonaEngine,replyCharLimit,limitReplyText} from './persona.mjs';
@@ -748,6 +749,7 @@ export class GroupBot {
   }
   async reply(event, text, mode = 'direct', imageId = '', browserImagePath = '', faceIds=[]) {
     if (!this.ready||this.paused(event.group_id)||event._contextEpoch!==undefined&&event._contextEpoch!==(this.group(event.group_id).contextEpoch||0)) return;
+    text = outboundText(text);
     const message = this.social.enabled ? [] : [{ type: 'at', data: { qq: String(event.user_id) } }];
     if (text) message.push({ type: 'text', data: { text: (this.social.enabled ? '' : '\n') + limitReplyText(text,this.cfg) } });
     const faces=Array.isArray(faceIds)?faceIds.filter(x=>Number.isInteger(x)&&x>=0&&x<=400).slice(0,2):[];
