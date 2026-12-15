@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 
-const reads=new Set(['get_group_member_info','get_group_member_list','get_msg','get_group_msg_history']);
+const reads=new Set(['get_group_member_info','get_group_member_list','get_msg','get_group_msg_history','get_friend_msg_history']);
 const writes=new Set(['set_group_ban','set_group_kick','delete_msg','_send_group_notice','set_essence_msg','delete_essence_msg','set_friend_add_request','set_group_add_request']);
 
 export class ModerationService {
@@ -44,8 +44,8 @@ export class ModerationService {
     }
     if(message.type==='api') {
       if(!reads.has(message.action)&&!writes.has(message.action))return;
-      // The Python layer validates scope, identity and approvals. Re-check the
-      // host's emergency switch immediately before every mutating dispatch.
+
+
       if(writes.has(message.action)&&(!this.enabled||this.settings().dryRun||this.guard&& !this.guard(message.action,message.params))) {
         proc.stdin.write(JSON.stringify({type:'apiResult',id:message.id,error:'MODERATION_DISABLED'})+'\n');return;
       }
@@ -86,7 +86,7 @@ export class ModerationService {
   async request(event){return this.enabled?this.call('request',event):null;}
   close(){
     const proc=this.proc;if(!proc)return;
-    // Let the Python worker close SQLite before the Windows venv launcher exits.
+
     proc.stdin.end();
     const timer=setTimeout(()=>{
       if(proc.exitCode===null&&proc.pid)spawn('taskkill.exe',['/PID',String(proc.pid),'/T','/F'],{windowsHide:true,stdio:'ignore'});

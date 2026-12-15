@@ -1,0 +1,12 @@
+{
+  "name": "xiaofeilong-qq-bot",
+  "private": true,
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "check:config": "node bridge.mjs --check-config",
+    "start": "node bridge.mjs",
+    "test:core": "node --test bridge.test.mjs memory.test.mjs conversation.test.mjs outbound-core.test.mjs portable-core.test.mjs"
+  }
+}

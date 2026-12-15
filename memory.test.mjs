@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {ChatMemory} from './memory.mjs';
 import {GroupBot} from './bridge.mjs';
-import {BotStorage} from './storage.mjs';
+import {BotStorage, SCHEMA_VERSION} from './storage.mjs';
 
 test('zero context TTL restores old messages and known bot replies after restart',t=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dfl-history-'));
@@ -49,5 +49,5 @@ test('FTS5 indexes long Chinese terms and stays consistent across update and del
   store.forget('123','456');
   assert.equal(store.searchEvents(['网球比赛'],{chat:'123'}).length,0);
   assert.equal(store.db.prepare('SELECT COUNT(*) n FROM chat_events_fts').get().n,0);
-  assert.equal(store.stats().schemaVersion,4);
+  assert.equal(store.stats().schemaVersion,SCHEMA_VERSION);
 });

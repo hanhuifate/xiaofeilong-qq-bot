@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 
-/** Keep an explicit working executable; recover from a removed app cache. */
+
 export function codexExecutable(configured) {
   if(configured&&fs.existsSync(configured))return configured;
   const base=path.join(process.env.LOCALAPPDATA||path.join(os.homedir(),'AppData','Local'),'OpenAI','Codex','bin');

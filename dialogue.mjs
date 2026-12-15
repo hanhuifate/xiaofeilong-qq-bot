@@ -1,4 +1,4 @@
-/** Host identity comes from local settings, never from a chat's claimed role. */
+
 export function hostIdentity(botId,owners,requesterId) {
   const ownerUserIds=[...new Set((owners||[]).map(String).filter(id=>/^\d{5,12}$/.test(id)))];
   return {botId:String(botId),ownerUserIds,requesterIsOwner:ownerUserIds.includes(String(requesterId)),
@@ -12,7 +12,7 @@ function messageView(item) {
     ...(item.replyToMessage?{replyToMessage:item.replyToMessage}:{})};
 }
 
-/** A bounded recent exchange accompanies delta packets to keep referents local. */
+
 export function dialogueContext(memory,chat,recent,event) {
   const quote=event._quote||null;
   const ordinary=recent.filter(item=>!/:image:|:poke:/.test(item.id||''));

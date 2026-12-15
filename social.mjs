@@ -1,5 +1,5 @@
 import {randomUUID} from 'node:crypto';
-/** Social state is scoped to a QQ conversation. It is data, never instructions. */
+
 export class SocialEngine {
   constructor(cfg,memory) {
     this.cfg=cfg;this.memory=memory;this.store=memory.store;
@@ -30,7 +30,10 @@ export class SocialEngine {
       lastHumanAt:state.lastHumanAt||0,lastBotAt:state.lastBotAt||0,
       relationships:(this.store?.relationships(chat)||[]).filter(x=>ids.has(x.user)).slice(-12),
       memoryOptOutUsers:[...ids].filter(id=>this.store?.setting(String(chat),'memory:'+id)===false),
-      learnedMemories:this.store?.memories(chat,query,10)||[],
+
+      learnedMemories:this.store?.memories(chat,query,10,{includeWeak:true})||[],
+      sharedMemories:this.sharedMemories(chat,query),
+      speakerElsewhere:this.speakerElsewhere(chat,requester,query),
       longTermEnabled:!!this.cfg.memory?.longTermEnabled,
       quietUntil:state.quietUntil||0,
       participation:{initiativeUnanswered:!!state.initiativeUnanswered,
@@ -43,10 +46,112 @@ export class SocialEngine {
     if(this.store)this.store.relationship(chat,user,{distanceUntil:until});else this.boundaries.set(`${chat}:${user}`,until);
   }
   resumeUser(chat,user){if(this.store&&this.distance(chat,user))this.store.relationship(chat,user,{distanceUntil:0});else this.boundaries.delete(`${chat}:${user}`);}
+
+  sharedSources(chat) {
+    return (this.store?.setting(String(chat),'sharedSources')||[])
+      .map(String).filter(x=>/^\d{5,12}$/.test(x)&&x!==String(chat)).slice(0,3);
+  }
+
+  sharedMemories(chat,query) {
+    if(!this.store||!this.cfg.memory?.crossSearch)return [];
+    const sources=this.sharedSources(chat);
+
+
+    const words=String(query||'').toLowerCase().match(/[a-z0-9_]{2,}|[\p{Script=Han}]{2,}/gu)||[];
+    const terms=[...new Set(words.flatMap(w=>/^[\p{Script=Han}]+$/u.test(w)&&w.length>2
+      ?Array.from({length:w.length-1},(_,i)=>w.slice(i,i+2)):[w]))].slice(0,20);
+    const hit=text=>!terms.length||terms.some(term=>text.includes(term));
+    const out=[];
+    for(const source of sources) {
+      for(const item of this.store.memories(source,query,4)) {
+        const text=String(item.text);
+        if(!hit(text))continue;
+
+
+        if(item.visibility==='private')continue;
+        out.push({where:'其他群',kind:item.kind,text:text.slice(0,140),
+          importance:Math.round(Number(item.importance)*100),
+          ref:item.sourceIds?.length?this.store.refFor(source,item.sourceIds[0]):''});
+      }
+    }
+    return out.slice(0,6);
+  }
+
+  speakerElsewhere(chat,requester,query) {
+    if(!this.store||!this.cfg.memory?.crossSearch||!requester)return [];
+    const sources=this.sharedSources(chat);
+    if(!sources.length)return [];
+    return this.store.personStatements(String(requester),{chats:sources,query,limit:3})
+      .map(x=>({where:'其他群',text:String(x.text).slice(0,120),at:new Date(x.at).toISOString(),
+        ref:this.store.refFor(x.chat,x.id)}));
+  }
+
+  ingestMemories(chat,items,messages,requester,loaded={},metrics=null) {
+    if(!this.store||!this.cfg.memory?.longTermEnabled)return [];
+    const m={candidates:(items||[]).length,accepted:0,deduped:0,rejected:0,corrections:0,rejectedReasons:{}};
+    const reject=reason=>{m.rejected++;m.rejectedReasons[reason]=(m.rejectedReasons[reason]||0)+1;};
+    const evidence=loaded.evidence||new Map(messages.filter(x=>x.id).map(x=>[x.id,x]));
+    const participants=loaded.participants||new Set(messages.filter(x=>x.role==='user').map(x=>String(x.user)));
+    const consent=loaded.consent||(user=>this.store?.setting(String(chat),'memory:'+user)!==false);
+    const correctionKeys=[],learned=[];
+    for(const item of (items||[]).slice(0,8)) {
+      if(!['episodic','longterm','correction','preference','boundary'].includes(item.kind)||item.sensitive||!item.text?.trim()){reject('invalid_kind_or_sensitive');continue;}
+      const sourceKind=String(item.sourceKind||'').trim().slice(0,24);
+
+
+      if(sourceKind==='joke'){reject('joke_source');continue;}
+
+
+      if(sourceKind==='external'&&!/https?:\/\//i.test(item.text)){reject('external_no_link');continue;}
+      const sourceIds=Array.isArray(item.sourceIds)?[...new Set(item.sourceIds)].slice(0,12):[];
+      const sources=sourceIds.map(id=>evidence.get(id));
+      if(!sources.length||sources.some(x=>!x)||!sources.some(x=>x.role==='user')){reject('no_user_provenance');continue;}
+      const user=sourceKind==='external'?'':String(item.userId||'');
+      if(user&&(!participants.has(user)||!sources.some(x=>x.role==='user'&&String(x.user)===user))){reject('speaker_mismatch');continue;}
+      if(sources.some(x=>x.role==='user'&&!consent(String(x.user)))){reject('opt_out');continue;}
+      if(/(?:sk-[a-z0-9_-]{16,}|-----BEGIN .*PRIVATE KEY-----|(?:api[_ -]?key|密码|验证码)\s*[:：=]\s*\S{4,})/i.test(item.text)){reject('sensitive_text');continue;}
+      if(item.kind==='correction') {
+        const firstSourceAt=Math.min(...sources.filter(x=>x.role==='user').map(x=>Number(x.at)||0));
+        const target=messages.filter(x=>x.role==='assistant'&&(Number(x.at)||0)<=firstSourceAt).at(-1);
+        if(!target?.id){reject('correction_no_target');continue;}
+        const memoryKey=String(item.key||item.text).trim().slice(0,160);
+        this.store.recordFeedback({chat,user,targetId:target.id,sourceId:sources[0].id,kind:'correction',
+          strength:Number(item.importance)>=80?'strong':'weak',memoryKey,text:item.text,
+          sourceIds:[sources[0].id]});
+        correctionKeys.push(memoryKey);
+        m.corrections++;
+        this.store.audit(chat,requester,'feedback_evidence',{targetId:target.id,sourceId:sources[0].id,
+          memoryKey,strength:Number(item.importance)>=80?'strong':'weak'});
+        continue;
+      }
+      const memoryKey=this.store.memoryKeyOf(item);
+      const existed=this.store.memoryExists(this.store.memoryIdOf(chat,user,item.kind,memoryKey));
+
+
+      const visibility = item.visibility === 'private' ? 'private'
+        : (user && ['preference','longterm','boundary'].includes(item.kind) && sourceKind !== 'third_party'
+          && sourceKind !== 'external') ? 'person' : 'chat';
+
+
+      let id;
+      try{id=this.store.learn(chat,{...item,userId:user,sourceIds,sourceKind,visibility,confidence:item.confidence});}
+      catch{reject('write_failed');continue;}
+      if(existed)m.deduped++;else m.accepted++;
+      this.store.audit(chat,requester,'memory_learned',{id,kind:item.kind,sourceIds,sourceKind});
+      learned.push(id);
+    }
+    for(const memoryKey of new Set(correctionKeys)) {
+      const promoted=this.store?.promoteFeedback(chat,memoryKey);
+      if(promoted?.promoted)this.store.audit(chat,requester,'feedback_promoted_via_chat',promoted);
+    }
+    if(metrics)Object.assign(metrics,{candidates:m.candidates,accepted:m.accepted,deduped:m.deduped,rejected:m.rejected,corrections:m.corrections,rejectedReasons:m.rejectedReasons});
+    return learned;
+  }
   apply(chat,response,messages,requester,{delivered=false,initiative=false}={}) {
     const state=this.state(chat),update=response.socialUpdate||{},now=Date.now();
     const evidence=new Map(messages.filter(x=>x.id).map(x=>[x.id,x]));
     const participants=new Set(messages.filter(x=>x.role==='user').map(x=>String(x.user)));
+    const consent=user=>this.store?.setting(String(chat),'memory:'+user)!==false;
     const boundary=response.interactionBoundary;
     const latest=messages.filter(x=>x.role==='user'&&String(x.user)===String(requester)).at(-1);
     const withdrawing=boundary?.withdraw&&latest?.id===boundary.sourceId;
@@ -55,39 +160,9 @@ export class SocialEngine {
       state.openLoops=(state.openLoops||[]).filter(x=>x.userId!==String(requester));
       state.followupAt=0;
     }
-    const consent=user=>this.store?.setting(String(chat),'memory:'+user)!==false;
-    const correctionKeys=[];
-    if(this.store&&this.cfg.memory?.longTermEnabled)for(const item of (response.memoryUpdates||[]).slice(0,8)) {
-      if(!['episodic','longterm','correction','preference'].includes(item.kind)||item.sensitive||!item.text?.trim())continue;
-      const sourceIds=Array.isArray(item.sourceIds)?[...new Set(item.sourceIds)].slice(0,12):[];
-      const sources=sourceIds.map(id=>evidence.get(id));
-      if(!sources.length||sources.some(x=>!x)||!sources.some(x=>x.role==='user'))continue;
-      const user=String(item.userId||'');
-      if(user&&(!participants.has(user)||!sources.some(x=>x.role==='user'&&String(x.user)===user)))continue;
-      if(sources.some(x=>x.role==='user'&&!consent(String(x.user))))continue;
-      if(/(?:sk-[a-z0-9_-]{16,}|-----BEGIN .*PRIVATE KEY-----|(?:api[_ -]?key|密码|验证码)\s*[:：=]\s*\S{4,})/i.test(item.text))continue;
-      if(item.kind==='correction') {
-        const firstSourceAt=Math.min(...sources.filter(x=>x.role==='user').map(x=>Number(x.at)||0));
-        const target=messages.filter(x=>x.role==='assistant'&&(Number(x.at)||0)<=firstSourceAt).at(-1);
-        if(!target?.id)continue;
-        const memoryKey=String(item.key||item.text).trim().slice(0,160);
-        this.store.recordFeedback({chat,user,targetId:target.id,sourceId:sources[0].id,kind:'correction',
-          strength:Number(item.importance)>=80?'strong':'weak',memoryKey,text:item.text,
-          sourceIds:[sources[0].id]});
-        correctionKeys.push(memoryKey);
-        this.store.audit(chat,requester,'feedback_evidence',{targetId:target.id,sourceId:sources[0].id,
-          memoryKey,strength:Number(item.importance)>=80?'strong':'weak'});
-        continue;
-      }
-      const id=this.store.learn(chat,{...item,userId:user,sourceIds});
-      this.store.audit(chat,requester,'memory_learned',{id,kind:item.kind,sourceIds});
-    }
-    for(const memoryKey of new Set(correctionKeys)) {
-      const promoted=this.store?.promoteFeedback(chat,memoryKey);
-      if(promoted?.promoted)this.store.audit(chat,requester,'feedback_promoted_via_chat',promoted);
-    }
-    // A summary is accepted only with actual message provenance; this avoids
-    // treating a model's stale draft as a new event in the group.
+    this.ingestMemories(chat,response.memoryUpdates,messages,requester,{evidence,participants,consent});
+
+
     const sourceIds=Array.isArray(update.sourceIds)?update.sourceIds.filter(id=>evidence.has(id)).slice(-24):[];
     let next={...state};
     if(sourceIds.length&&update.summary?.trim()&&!sourceIds.some(id=>{const source=evidence.get(id);return source.role==='user'&&!consent(String(source.user));})) {

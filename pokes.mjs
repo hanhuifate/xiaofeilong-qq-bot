@@ -18,7 +18,7 @@ export class PokeController {
     this.random = options.random || Math.random;
     this.file = options.file || path.join(root, 'data', 'poke-preferences.json');
     this.groups = new Map(); this.optouts = {};
-    try { this.optouts = JSON.parse(fs.readFileSync(this.file, 'utf8')); } catch { /* no preferences */ }
+    try { this.optouts = JSON.parse(fs.readFileSync(this.file, 'utf8')); } catch {                      }
   }
   group(id) {
     const key = String(id);

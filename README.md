@@ -1,3 +1,22 @@
+## Portable QQ core preview
+
+This is the QQ message bridge, routing, reply filtering, delivery bookkeeping,
+model adapters, and memory code. It does not include the original deployment's
+configuration, memory database, login state, downloads, or local services.
+
+1. Use Node.js 22.13 or newer. Copy config.example.json to the ignored config.json.
+2. Enter your own QQ ID, allowed group IDs, local OneBot endpoint and token.
+   Keep credentials local; see api-config.example.json for a compatible model API.
+3. Run npm run check:config to validate config without contacting QQ or the model.
+4. Run npm run test:core for synthetic accounts and an isolated loopback OneBot mock.
+5. Run npm start only when you intend to connect your configured OneBot and model.
+
+The sample starts with restricted group routing and optional integrations off.
+Python moderation, browser, media, audio, and other optional services require
+separate local setup and are not covered by the core smoke test. Back up any
+existing memory database and test schema migrations on a copy before switching.
+Publishing the source does not deploy it or alter any existing bot.
+
 # 小肥龙 · QQ 机器人（本机版）
 
 基于 NapCat + AstrBot + Codex App Server 的本机 QQ 聊天机器人。每个群/私聊使用一个持久 Codex Thread，具备人格、长期记忆、自然社交、图片识别、语音转写、群管理与图片生成等能力，并提供仅监听 `127.0.0.1` 的网页面板。

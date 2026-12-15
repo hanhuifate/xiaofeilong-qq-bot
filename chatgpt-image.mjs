@@ -3,6 +3,7 @@ import path from 'node:path';
 import http from 'node:http';
 import {createHash,randomBytes,timingSafeEqual} from 'node:crypto';
 import {inflateSync} from 'node:zlib';
+import {ChatGPTCDPWorker} from './chatgpt-cdp-worker.mjs';
 
 export const imageFinalStates=new Set(['completed','failed','cancelled','quota_exhausted','attention_required']);
 const phases=new Set(['opening','submitting','running','downloading','quota_exhausted','login_required','captcha_required','attention_required','failed']);
@@ -38,12 +39,47 @@ export function imageExtension(bytes) {
   throw Error('IMAGE_BYTES_INVALID');
 }
 
-// Only image jobs reach the browser. No QQ history, identifiers, local tools or
-// browser credentials cross this API. The extension returns bytes, never a URL
-// for the server to fetch, so it cannot turn a model's URL into an SSRF request.
+
+export function aspectOf(ratio) {
+  const m=/^(\d{1,2}):(\d{1,2})$/.exec(String(ratio||'').trim());
+  if(!m)return null;
+  const w=Number(m[1]),h=Number(m[2]);
+  return w>0&&h>0?w/h:null;
+}
+
+
+export function imageDimensions(bytes) {
+  try {
+    if (bytes.length > 8 && bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])))
+      return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
+    if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+      let offset = 2;
+      while (offset + 9 < bytes.length) {
+        if (bytes[offset] !== 0xff) { offset += 1; continue; }
+        const marker = bytes[offset + 1];
+        if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker))
+          return { width: bytes.readUInt16BE(offset + 7), height: bytes.readUInt16BE(offset + 5) };
+        offset += 2 + bytes.readUInt16BE(offset + 2);
+      }
+    }
+    if (bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP') {
+      if (bytes.toString('ascii', 12, 16) === 'VP8 ') return { width: bytes.readUInt16LE(26) & 0x3fff, height: bytes.readUInt16LE(28) & 0x3fff };
+      if (bytes.toString('ascii', 12, 16) === 'VP8L') {
+        const b = bytes.readUInt32LE(21);
+        return { width: (b & 0x3fff) + 1, height: ((b >> 14) & 0x3fff) + 1 };
+      }
+      if (bytes.toString('ascii', 12, 16) === 'VP8X') return { width: bytes.readUIntLE(24, 3) + 1, height: bytes.readUIntLE(27, 3) + 1 };
+    }
+  } catch {                       }
+  return null;
+}
+
 export class ChatGPTImageService {
-  constructor(cfg,root,{onConversation=async()=>{}}={}) {
+  constructor(cfg,root,{onConversation=async()=>{},wake=null}={}) {
     this.cfg=cfg;this.root=root;this.onConversation=onConversation;
+
+
+    this.wake=typeof wake==='function'?wake:null;
     this.outputRoot=path.join(root,'outputs','chatgpt-images');
     this.file=path.join(root,'data','chatgpt-image-jobs.json');this.jobs=read(this.file,{});
     this.tokenFile=path.join(root,'data','chatgpt-image-token.txt');
@@ -59,7 +95,8 @@ export class ChatGPTImageService {
     captchaRequired:this.worker.captchaRequired===true,activeJob:active?.id||'',workerChanged:!!(active&&this.worker.clientId&&active.clientId!==this.worker.clientId),
     workerVersion:this.worker.version||'',generating:this.worker.generating===true,imageDetected:this.worker.imageDetected===true,
     assistantTurns:this.worker.assistantTurns||0,imageCandidates:this.worker.imageCandidates||0,
-    lastError:this.lastError||'',jobs:Object.values(this.jobs).slice(-12).reverse().map(j=>({id:j.id,status:j.status,late:!!j.late,createdAt:j.createdAt,conversationUrl:j.conversationUrl||'',groupStatus:j.groupStatus||'pending'}))};}
+    tabs:Number(this.worker.tabs)||0,closedTabs:Number(this.worker.closedTabs)||0,
+    lastError:this.lastError||'',lastCdpError:this.worker.lastCdpError||'',jobs:Object.values(this.jobs).slice(-12).reverse().map(j=>({id:j.id,status:j.status,late:!!j.late,createdAt:j.createdAt,conversationUrl:j.conversationUrl||'',groupStatus:j.groupStatus||'pending'}))};}
   async available(){const s=this.status();return s.service==='ok'&&s.pageReady;}
   async generate(chat,request) {
     const s=this.status();
@@ -117,9 +154,19 @@ export class ChatGPTImageService {
     const bytes=Buffer.from(text,'base64'),ext=imageExtension(bytes),hash=createHash('sha256').update(bytes).digest('hex');
     if(j.status==='completed'){if(j.sha256!==hash)throw Error('JOB_ALREADY_COMPLETED');return {ok:true,status:'completed'};}
     if(imageFinalStates.has(j.status))throw Error('JOB_TERMINAL');
+
+
+    const dims=imageDimensions(bytes);
+    const want=aspectOf(j.ratio);
+    if(dims&&want){
+      const got=dims.width/dims.height;
+      if(Math.abs(got-want)/want>0.12)
+        throw Error(`IMAGE_ASPECT_MISMATCH:${dims.width}x${dims.height}:wanted ${j.ratio}`);
+    }
     const dir=path.join(this.outputRoot,j.chatHash);fs.mkdirSync(dir,{recursive:true});
     const file=path.join(dir,j.id+'.'+ext);fs.writeFileSync(file+'.tmp',bytes);fs.renameSync(file+'.tmp',file);
-    Object.assign(j,{status:'completed',images:[file],sha256:hash,completedAt:Date.now(),updatedAt:Date.now()});this.persist();
+    Object.assign(j,{status:'completed',images:[file],sha256:hash,completedAt:Date.now(),updatedAt:Date.now(),
+      dimensions:dims||undefined});this.persist();
     return {ok:true,status:'completed'};
   }
   jobStatus(id){const j=this.jobs[id];return j?{ok:true,job_id:id,status:j.status,stage:j.error||j.status,images:j.images||[],conversationUrl:j.conversationUrl||''}:{ok:false};}
@@ -129,11 +176,31 @@ export class ChatGPTImageService {
     if(j.status==='completed')return {ok:true,status:j.status};
     if(['cancelled','failed','quota_exhausted'].includes(j.status))throw Error('JOB_TERMINAL');
     if(!this.status().pageReady||!this.worker.clientId)throw Error('CHATGPT_NOT_READY');
-    // Explicit local recovery only exports the saved conversation. Rotate the
-    // lease so a removed/reinstalled worker cannot keep writing to this job.
+
+
     j.clientId=this.worker.clientId;j.lease=randomBytes(24).toString('hex');
     j.status='running';j.resumeStatus='opening';j.error='';j.updatedAt=Date.now();j.recoveredAt=Date.now();this.persist();
     return {ok:true,status:'running',conversationUrl:j.conversationUrl};
+  }
+
+
+  async clientImage(input){
+    const prompt=String(input?.prompt||'').trim();
+    if(!prompt||prompt.length>3000)throw Error('IMAGE_PROMPT_INVALID');
+    const ratio=String(input?.ratio||'');
+    const who=String(input?.client||'studio').replace(/[^\w:.-]/g,'').slice(0,80);
+
+
+    try{if(this.wake)await this.wake();}catch{                 }
+    return this.generate(`studio-job:${who}`,{prompt,
+      ratio:['1:1','16:9','9:16','4:3','3:4','3:2','2:3'].includes(ratio)?ratio:'16:9'});
+  }
+
+  clientJob(input){
+    const id=String(input?.id||'');
+    const j=this.jobs[id];
+    if(!j)throw Error('IMAGE_JOB_NOT_FOUND');
+    return {...this.jobStatus(id),imagePaths:(j.images||[]).map(p=>this.imagePath(p)).filter(Boolean)};
   }
   imagePath(value) {
     if(typeof value!=='string'||!fs.existsSync(value)||!fs.existsSync(this.outputRoot))return null;
@@ -146,8 +213,8 @@ export class ChatGPTImageService {
       if(imageFinalStates.has(j.status))return {...this.jobStatus(id),imagePaths:(j.images||[]).map(p=>this.imagePath(p)).filter(Boolean)};
       const timeout=(j.status==='queued'?(this.settings().queueTimeoutSeconds||1800):(this.settings().waitTimeoutSeconds||1200))*1000;
       if(Date.now()-(j.startedAt||j.createdAt)>timeout) {
-        // The page may still finish later. Keep observing this exact job; never
-        // re-submit a prompt or claim that a running image failed on a timer.
+
+
         j.late=true;
       }
       await this.pollDelay(2000);
@@ -165,9 +232,12 @@ export class ChatGPTImageService {
         if(origin&&!/^chrome-extension:\/\/[a-p]{32}$/.test(origin))return send(403,{error:'FORBIDDEN'});
         const provided=Buffer.from(String(req.headers.authorization||'').replace(/^Bearer /,'')),secret=Buffer.from(this.token);
         if(provided.length!==secret.length||!timingSafeEqual(provided,secret))return send(401,{error:'UNAUTHORIZED'});
-        if(!['/worker/heartbeat','/worker/claim','/worker/update','/worker/image'].includes(req.url)||!req.headers['content-type']?.startsWith('application/json'))return send(403,{error:'FORBIDDEN'});
+        if(!['/worker/heartbeat','/worker/claim','/worker/update','/worker/image','/worker/mode','/client/image','/client/job'].includes(req.url)||!req.headers['content-type']?.startsWith('application/json'))return send(403,{error:'FORBIDDEN'});
         let size=0;const chunks=[];for await(const chunk of req){size+=chunk.length;if(size>(req.url==='/worker/image'?45*1024*1024:12000))return send(413,{error:'BODY_TOO_LARGE'});chunks.push(chunk);}
         const input=JSON.parse(Buffer.concat(chunks).toString('utf8'));
+
+
+        if(req.url==='/worker/mode')return send(200,{ok:true,cdp:this.settings().cdpWorkerEnabled!==false,provider:'chatgpt'});
         if(req.url==='/worker/heartbeat') {
           const count=value=>Number.isInteger(value)&&value>=0&&value<=10000?value:0;
           this.worker={at:Date.now(),pageReady:input.pageReady===true,quotaRequired:input.quotaRequired===true,loginRequired:input.loginRequired===true,captchaRequired:input.captchaRequired===true,
@@ -178,12 +248,20 @@ export class ChatGPTImageService {
         }
         if(req.url==='/worker/claim')return send(200,{ok:true,job:this.claim(input.clientId)});
         if(req.url==='/worker/update')return send(200,await this.updateJob(input));
+
+
+        if(req.url==='/client/image')return send(200,await this.clientImage(input));
+        if(req.url==='/client/job')return send(200,this.clientJob(input));
         return send(200,await this.acceptImage(input));
       }catch(error){send(400,{error:/^[A-Z_]+$/.test(error.message)?error.message:'INVALID_REQUEST'});}
     });
     try {await new Promise((resolve,reject)=>{this.server.once('error',reject);this.server.listen(port,'127.0.0.1',resolve);});}
     catch {this.lastError='IMAGE_BRIDGE_PORT_UNAVAILABLE';this.server.close();this.server=null;return;}
+    if(this.settings().cdpWorkerEnabled!==false) {
+      this.cdpWorker=new ChatGPTCDPWorker(this,{root:this.root,port:this.settings().debugPort||9229});
+      this.cdpWorker.start();
+    }
     this.organizerTimer=setInterval(()=>{for(const j of Object.values(this.jobs).filter(j=>j.conversationUrl&&j.groupStatus!=='grouped').slice(-5))void this.organize(j);},30000);this.organizerTimer.unref();
   }
-  close(){this.closed=true;clearInterval(this.organizerTimer);this.server?.close();}
+  close(){this.closed=true;clearInterval(this.organizerTimer);this.cdpWorker?.close();this.server?.close();}
 }

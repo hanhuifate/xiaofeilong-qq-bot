@@ -72,6 +72,31 @@ export class MediaStore {
     this.settings = { maxBytes: 10 * 1024 * 1024, maxSavedPerGroup: 100, maxTransientPerGroup: 40,
       maxGroupBytes: 200 * 1024 * 1024, transientMinutes: 45, maxImagesPerTurn: 2, ...cfg.media };
     this.indexes = new Map(); this.serial = Promise.resolve();
+    this.mediaIndex = options.index || null;
+  }
+
+  attachIndex(index) { if (index && !this.mediaIndex) this.mediaIndex = index; return this.mediaIndex; }
+  scope(group) {
+    const self = group ? String(group) : '';
+    if (!this.settings.shared) return self ? [self] : [];
+    let chats = [];
+    try {
+      chats = fs.readdirSync(this.dir, { withFileTypes: true })
+        .filter(x => x.isDirectory() && /^(?:private-)?\d+$/.test(x.name))
+        .map(x => x.name.replace('private-', 'private:')).filter(x => allowedChat(this.cfg, x));
+    } catch {                                                                   }
+    if (self && !chats.includes(self)) chats.push(self);
+    return chats;
+  }
+
+  note(group, item, { at = Date.now(), user = '', messageId = '', label, description, saved } = {}) {
+    if (!this.mediaIndex || !item?.id) return;
+    try {
+      this.mediaIndex.record({ chat: String(group), hash: item.id, at, user, messageId,
+        extension: item.extension, width: item.width, height: item.height, bytes: item.bytes,
+        animated: item.animated, saved: saved ?? item.saved, label: label ?? item.label,
+        description: description ?? item.description });
+    } catch {                                                             }
   }
   directory(group) {
     const id = String(group);
@@ -83,7 +108,7 @@ export class MediaStore {
     if (!this.indexes.has(key)) {
       fs.mkdirSync(dir, { recursive: true });
       let items = [];
-      try { const data = JSON.parse(fs.readFileSync(path.join(dir, 'index.json'), 'utf8')); if (Array.isArray(data)) items = data; } catch { /* new library */ }
+      try { const data = JSON.parse(fs.readFileSync(path.join(dir, 'index.json'), 'utf8')); if (Array.isArray(data)) items = data; } catch {                   }
       this.indexes.set(key, items.filter(x => /^[a-f0-9]{24}$/.test(x.id) && ['jpg', 'png', 'gif', 'webp'].includes(x.extension)));
       this.prune(key);
     }
@@ -103,7 +128,11 @@ export class MediaStore {
     for (const item of items) {
       const files = this.files(group, item);
       if (keep.has(item.id) && fs.existsSync(files.original) && fs.existsSync(files.preview)) retained.push(item);
-      else { for (const file of Object.values(files)) { try { fs.unlinkSync(file); } catch { /* absent */ } } }
+      else {
+        for (const file of Object.values(files)) { try { fs.unlinkSync(file); } catch {              } }
+
+        try { this.mediaIndex?.patch(key, item.id, { file_state: 'pruned' }); } catch {                      }
+      }
     }
     this.indexes.set(key, retained); this.save(group);
   }
@@ -113,7 +142,31 @@ export class MediaStore {
     return { original: path.join(dir, `${item.id}.${item.extension}`), preview: path.join(dir, `${item.id}.vision.jpg`) };
   }
   get(group, id) { return this.index(group).find(x => x.id === id); }
-  async addBytes(group, bytes, { label = '', saved = false, owner = '' } = {}) {
+
+  link(source, dest) {
+    try { fs.linkSync(source, dest); }
+    catch { fs.copyFileSync(source, dest); }
+  }
+
+
+  reuse(group, id) {
+    if (this.settings.crossChatDedupe === false) return null;
+    let source;
+    try { source = this.mediaIndex?.locate(id, String(group)); } catch { return null; }
+    if (!source || !/^[a-f0-9]{24}$/.test(String(source.hash)) || !['jpg', 'png', 'gif', 'webp'].includes(source.extension)) return null;
+    const origin = path.join(this.directory(source.chat), `${id}.${source.extension}`);
+    const preview = path.join(this.directory(source.chat), `${id}.vision.jpg`);
+    if (!fs.existsSync(origin) || !fs.existsSync(preview)) return null;
+    const files = this.files(group, { id, extension: source.extension });
+    try {
+      fs.mkdirSync(path.dirname(files.original), { recursive: true });
+      this.link(origin, files.original); this.link(preview, files.preview);
+    } catch { return null; }
+    return { id, extension: source.extension, width: Number(source.width) || 0, height: Number(source.height) || 0,
+      animated: !!source.animated, bytes: Number(source.bytes) || fs.statSync(files.original).size,
+      saved: false, label: '', description: '', owner: '', createdAt: Date.now() };
+  }
+  async addBytes(group, bytes, { label = '', saved = false, owner = '', messageId = '', at = Date.now() } = {}) {
     if (bytes.length > this.settings.maxBytes) throw new Error('IMAGE_TOO_LARGE');
     this.index(group); this.prune(group);
     const id = createHash('sha256').update(bytes).digest('hex').slice(0, 24);
@@ -123,9 +176,17 @@ export class MediaStore {
     if (existing) {
       if (saved && !existing.saved) { existing.saved = true; existing.owner = String(owner); }
       if (label.trim()) existing.label = label.trim().slice(0, 80);
-      existing.createdAt = Date.now(); this.save(group); return existing;
+      existing.createdAt = Date.now(); this.save(group);
+      this.note(group, existing, { at, user: owner, messageId });
+      return existing;
     }
     if (items.reduce((n, x) => n + x.bytes, 0) + bytes.length > this.settings.maxGroupBytes) throw new Error('IMAGE_LIBRARY_FULL');
+    const reused = this.reuse(group, id);
+    if (reused) {
+      items.push(reused); this.save(group);
+      this.note(group, reused, { at, user: owner, messageId });
+      return reused;
+    }
     const dir = this.directory(group), input = path.join(dir, `${randomUUID()}.download`), preview = path.join(dir, `${id}.vision.jpg`);
     fs.writeFileSync(input, bytes);
     try {
@@ -133,9 +194,11 @@ export class MediaStore {
       if (!['jpg', 'png', 'gif', 'webp'].includes(info.extension)) throw new Error('IMAGE_VALIDATION_FAILED');
       const item = { id, extension: info.extension, width: info.width, height: info.height, animated: info.animated,
         bytes: bytes.length, saved, label: label.trim().slice(0, 80), description: '', owner: String(owner), createdAt: Date.now() };
-      fs.renameSync(input, this.files(group, item).original); items.push(item); this.save(group); return item;
-    } catch (err) { try { fs.unlinkSync(preview); } catch { /* absent */ } throw err; }
-    finally { try { fs.unlinkSync(input); } catch { /* moved */ } }
+      fs.renameSync(input, this.files(group, item).original); items.push(item); this.save(group);
+      this.note(group, item, { at, user: owner, messageId });
+      return item;
+    } catch (err) { try { fs.unlinkSync(preview); } catch {              } throw err; }
+    finally { try { fs.unlinkSync(input); } catch {             } }
   }
   ingest(event, text = '') {
     const operation = async () => {
@@ -149,7 +212,13 @@ export class MediaStore {
             const info = await this.api.call('get_image', { file: segment.data.file }); url = info.url;
           }
           const bytes = await downloadImage(url, this.settings.maxBytes, this.fetcher);
-          items.push(await this.addBytes(String(event.group_id), bytes, { saved: feed, label, owner: event.user_id }));
+          const item = await this.addBytes(String(event.group_id), bytes, { saved: feed, label, owner: event.user_id,
+            messageId: String(event.message_id || ''), at: Number(event.time) ? Number(event.time) * 1000 : Date.now() });
+
+
+          const sticker = segment.type === 'mface' || Number(segment.data?.sub_type) === 1
+            || /动画表情/.test(String(segment.data?.summary || ''));
+          items.push({ ...item, source: segment.type, sticker, path: this.files(String(event.group_id), item).original });
         } catch (err) { errors.push(err.message); }
       }
       return { items, errors, feed };
@@ -171,12 +240,21 @@ export class MediaStore {
     if (query) unique.sort((a, b) => Number(query.includes(a.label) && !!a.label) - Number(query.includes(b.label) && !!b.label));
     return unique.slice(-50);
   }
+
+  find(group, id) {
+    const own = this.get(group, id);
+    if (own) return { item: own, chat: String(group) };
+    if (!this.settings.shared) return null;
+    const shared = this.sharedEntries(group).find(x => x.item.id === id);
+    return shared ? { item: shared.item, chat: shared.chat } : null;
+  }
   attachments(group, ids, { freshOnly = false } = {}) {
     const selected = [];
     for (const id of [...new Set(ids)].reverse()) {
-      const item = this.get(group, id);
-      if (!item || (freshOnly && item.description)) continue;
-      selected.push({ id, label: item.label, description: item.description, path: this.files(group, item).preview });
+      const found = this.find(group, id);
+      if (!found || (freshOnly && found.item.description)) continue;
+      selected.push({ id, label: found.item.label, description: found.item.description,
+        path: this.files(found.chat, found.item).preview });
       if (selected.length >= this.settings.maxImagesPerTurn) break;
     }
     return selected.reverse();
@@ -187,7 +265,10 @@ export class MediaStore {
     for (const note of notes) {
       if (!attachedIds.includes(note.id) || typeof note.description !== 'string') continue;
       const item = this.get(group, note.id);
-      if (item) { item.description = note.description.slice(0, 240); changed = true; }
+      if (item) {
+        item.description = note.description.slice(0, 240); changed = true;
+        try { this.mediaIndex?.patch(String(group), item.id, { description: item.description }); } catch {                      }
+      }
     }
     if (changed) this.save(group);
   }
@@ -204,6 +285,7 @@ export class MediaStore {
       if (!item.saved) item.owner = String(owner);
       item.saved = true;
       if (label.trim()) item.label = label.trim().slice(0, 80);
+      try { this.mediaIndex?.patch(String(group), item.id, { saved: 1, owner: String(owner), label: item.label }); } catch {                      }
     }
     if (selected.length) this.save(group);
     return selected;
@@ -213,7 +295,50 @@ export class MediaStore {
     group = shared?.chat || group;
     const item = shared?.item || this.get(group, id);
     if (!item || item.owner !== String(owner)) return false;
-    for (const file of Object.values(this.files(group, item))) { try { fs.unlinkSync(file); } catch { /* absent */ } }
+    for (const file of Object.values(this.files(group, item))) { try { fs.unlinkSync(file); } catch {              } }
+    try { this.mediaIndex?.forget(String(group), id); } catch {                      }
     this.indexes.set(String(group), this.index(group).filter(x => x.id !== id)); this.save(group); return true;
+  }
+
+
+  library(group, query = '', { user = '', limit = 20, saved = false } = {}) {
+    if (!this.mediaIndex) return this.catalog(group, query);
+    try {
+      const rows = this.mediaIndex.search(this.scope(group), { query, user, limit, saved });
+      return rows.map(row => ({ id: row.hash, label: row.label, description: row.description,
+        from: row.user, at: row.last_at, seen: row.seen, saved: !!row.saved,
+        present: row.file_state === 'present' && this.filePresent(row) }));
+    } catch { return this.catalog(group, query); }
+  }
+  filePresent(row) {
+    try { return fs.existsSync(path.join(this.directory(row.chat), `${row.hash}.${row.extension}`)); }
+    catch { return false; }
+  }
+  stats(group = '') { return this.mediaIndex ? this.mediaIndex.stats(this.scope(group)) : null; }
+
+  backfill() {
+    if (!this.mediaIndex) return 0;
+    let chats = [];
+    try {
+      chats = fs.readdirSync(this.dir, { withFileTypes: true })
+        .filter(x => x.isDirectory() && /^(?:private-)?\d+$/.test(x.name))
+        .map(x => x.name.replace('private-', 'private:')).filter(x => allowedChat(this.cfg, x));
+    } catch { return 0; }
+    let count = 0;
+    for (const chat of chats) {
+      let items = [];
+      try { const data = JSON.parse(fs.readFileSync(path.join(this.directory(chat), 'index.json'), 'utf8')); if (Array.isArray(data)) items = data; } catch {                     }
+
+      for (const item of items) {
+        if (!/^[a-f0-9]{24}$/.test(String(item.id)) || !['jpg', 'png', 'gif', 'webp'].includes(item.extension)) continue;
+        try {
+          if (this.mediaIndex.seed({ chat, hash: item.id, at: Number(item.createdAt) || Date.now(), user: item.owner || '',
+            extension: item.extension, width: item.width, height: item.height, bytes: item.bytes,
+            animated: item.animated, saved: item.saved, label: item.label, description: item.description })) count++;
+        } catch {                            }
+      }
+      try { this.index(chat); } catch {                            }
+    }
+    return count;
   }
 }

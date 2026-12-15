@@ -25,6 +25,7 @@ test('QQ transport is not called for internal records and sends only the clean r
   const calls = [];
   const bot = {
     ready: true,
+    callSend: GroupBot.prototype.callSend,
     paused: () => false,
     cfg: { maxReplyChars: 300 },
     social: { enabled: false },

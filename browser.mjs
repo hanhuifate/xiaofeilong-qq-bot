@@ -29,11 +29,21 @@ export class IsolatedBrowser {
   constructor(cfg, root) {
     this.cfg = cfg; this.root = root;
     this.groups = new Set((cfg.capabilities?.browserGroups || []).map(String));
+
+
+    this.chats = new Set((cfg.capabilities?.browserChats || []).map(String));
+    this.allChats = cfg.capabilities?.browserAllChats === true;
     this.port = Number(cfg.capabilities?.browserDebugPort || 19333);
     this.dir = path.join(root, 'data', 'browser'); this.pending = new Map(); this.nextId = 0; this.freshScreenshots = new Set();
     this.testIntents = new Map(); this.testsFile = path.join(this.dir, 'completed-tests.json');
   }
-  enabledFor(group) { return this.groups.has(String(group)); }
+  enabledFor(group) {
+    const key = String(group);
+    if (this.groups.has(key) || this.chats.has(key)) return true;
+    return this.allChats && /^private:\d+$/.test(key);
+  }
+
+  keyDir(group) { return String(group).replace(/[^\w.-]/g, '_'); }
   authorizeTest(group) { if (this.enabledFor(group)) this.testIntents.set(String(group), Date.now() + 30 * 60000); }
   testAllowed(group) { return (this.testIntents.get(String(group)) || 0) > Date.now(); }
   completedTests() {
@@ -47,15 +57,16 @@ export class IsolatedBrowser {
   }
   async testIdentity() {
     const result = await this.call('Runtime.evaluate', { expression: 'JSON.stringify({title:document.title.slice(0,160),url:location.href})', returnByValue: true });
-    let page = {}; try { page = JSON.parse(result.result?.value || '{}'); } catch { /* rejected below */ }
+    let page = {}; try { page = JSON.parse(result.result?.value || '{}'); } catch {                      }
     const url = await publicUrl(page.url); const parsed = new URL(url); parsed.search = ''; parsed.hash = '';
     return { url: parsed.href, title: String(page.title || '').slice(0, 160), id: createHash('sha256').update(parsed.href).digest('hex') };
   }
   async start() {
+    this.armIdle();
     if (this.ws?.readyState === WebSocket.OPEN) return;
     const endpoint = `http://127.0.0.1:${this.port}/json/version`;
     let info;
-    try { info = await (await fetch(endpoint, { signal: AbortSignal.timeout(700) })).json(); } catch { /* launch below */ }
+    try { info = await (await fetch(endpoint, { signal: AbortSignal.timeout(700) })).json(); } catch {                    }
     if (!info) {
       const executable = edgePath(this.cfg); if (!executable) throw new Error('BROWSER_EDGE_NOT_FOUND');
       fs.mkdirSync(this.dir, { recursive: true });
@@ -64,7 +75,7 @@ export class IsolatedBrowser {
         { windowsHide: true, stdio: 'ignore' });
       for (let i = 0; i < 30; i++) {
         await pause(250);
-        try { info = await (await fetch(endpoint, { signal: AbortSignal.timeout(700) })).json(); break; } catch { /* keep waiting */ }
+        try { info = await (await fetch(endpoint, { signal: AbortSignal.timeout(700) })).json(); break; } catch {                    }
       }
     }
     if (!info?.webSocketDebuggerUrl) throw new Error('BROWSER_START_FAILED');
@@ -107,19 +118,19 @@ export class IsolatedBrowser {
     if (!/提交|交卷|完成|检查答案|submit|finish|check\s*answers/i.test(element.text || '') && !/submit/i.test(element.type || '')) throw new Error('BROWSER_TEST_SUBMIT_REJECTED');
   }
   async snapshot(group) {
-    if (!/^\d+$/.test(String(group))) throw new Error('BROWSER_GROUP_REJECTED');
+    if (!/^(?:\d+|private:\d+)$/.test(String(group))) throw new Error('BROWSER_GROUP_REJECTED');
     const [shot, meta] = await Promise.all([
       this.call('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false }),
       this.call('Runtime.evaluate', { expression: 'JSON.stringify({title:document.title.slice(0,120),url:location.href})', returnByValue: true })
     ]);
-    const dir = path.join(this.dir, String(group)); fs.mkdirSync(dir, { recursive: true });
+    const dir = path.join(this.dir, this.keyDir(group)); fs.mkdirSync(dir, { recursive: true });
     const imagePath = path.join(dir, 'latest.png'); fs.writeFileSync(imagePath, Buffer.from(shot.data, 'base64'));
-    let page = {}; try { page = JSON.parse(meta.result?.value || '{}'); } catch { /* display remains optional */ }
+    let page = {}; try { page = JSON.parse(meta.result?.value || '{}'); } catch {                                }
     this.freshScreenshots.add(String(group));
     return { imagePath, title: String(page.title || '').slice(0, 120), url: String(page.url || '').slice(0, 1000) };
   }
   attachment(group) {
-    const imagePath = path.join(this.dir, String(group), 'latest.png');
+    const imagePath = path.join(this.dir, this.keyDir(group), 'latest.png');
     return this.freshScreenshots.has(String(group)) && fs.existsSync(imagePath)
       ? [{ id: 'browser-latest', label: '隔离浏览器当前截图', description: '这是当前网页截图，只能据图回答。', path: imagePath }] : [];
   }
@@ -147,8 +158,8 @@ export class IsolatedBrowser {
       const element = await this.elementAt(action.x, action.y); this.safeTestSubmit(element);
       const test = await this.testIdentity();
       if (this.completedTests().some(item => item.id === test.id)) throw new Error('BROWSER_TEST_ALREADY_COMPLETED');
-      // Persist before dispatch: if the page accepts the click but disconnects before its reply,
-      // never retry the same test submission.
+
+
       this.recordTest(test.id, test.url, test.title);
       await this.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: action.x, y: action.y, button: 'left', clickCount: 1 });
       await this.call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: action.x, y: action.y, button: 'left', clickCount: 1 });
@@ -160,5 +171,10 @@ export class IsolatedBrowser {
     else if (type !== 'screenshot') throw new Error('BROWSER_ACTION_REJECTED');
     await pause(900); return this.snapshot(group);
   }
-  close() { this.freshScreenshots.clear(); try { this.ws?.close(); } catch { /* ignore */ } try { this.proc?.kill(); } catch { /* ignore */ } }
+  armIdle() {
+    clearTimeout(this.idleTimer);
+    const minutes=Math.max(1,Math.min(60,Number(this.cfg.capabilities?.browserIdleMinutes)||5));
+    this.idleTimer=setTimeout(()=>this.close(),minutes*60000);this.idleTimer.unref?.();
+  }
+  close() { clearTimeout(this.idleTimer);this.freshScreenshots.clear();this.sessionId=null;try { this.ws?.close(); } catch {              }this.ws=null;try { this.proc?.kill(); } catch {              }this.proc=null; }
 }
