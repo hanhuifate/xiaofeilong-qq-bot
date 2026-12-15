@@ -1,4 +1,4 @@
-/** Public QQ avatars only: model output supplies a QQ number, never a URL. */
+
 export function avatarUrl(user) {
   if(!/^[1-9]\d{4,11}$/.test(String(user)))throw Error('AVATAR_ACCOUNT_INVALID');
   return `https://thirdqq.qlogo.cn/g?b=sdk&s=640&nk=${user}`;

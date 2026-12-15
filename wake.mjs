@@ -47,14 +47,14 @@ export class WakeManager {
       if (/那(?:么|这个|怎么|为什么)|所以|刚才|上面|还是|具体|继续|没懂|不明白|再说|还有|对了/.test(text) || words.some(w => text.includes(w))) return 'followup';
     }
     if (now - (s.calls.at(-1) || 0) < minInterval * 1000) return null;
-    // Let the conversation model judge social relevance, rather than a
-    // keyword list or random lottery excluding ordinary banter upfront.
+
+
     if (activity?.activeMode && activity.semanticParticipation && text.trim()) return 'social_context';
     if (/(?:有谁|谁知道|有没有人|有人会|求助|请教|帮忙|如何|为什么|怎么(?:做|用|写|修|解决|安装|配置)|报错|编译失败)/.test(text) &&
         !/(?:你(?:们)?(?:几点|在哪|到哪|到了|吃了|回家)|给我打电话)/.test(text)) return 'public_help';
     if (activity?.activeMode && message.messageId !== undefined && activity.activeProbability > 0) {
-      // Keep this social wake decision stable across repeated dispatch checks
-      // for the same QQ message.
+
+
       let hash = 2166136261;
       for (const ch of `${chat}:${message.messageId}`) hash = Math.imul(hash ^ ch.charCodeAt(0), 16777619) >>> 0;
       if (hash / 0x100000000 < Math.min(1, activity.activeProbability)) return 'active_chat';

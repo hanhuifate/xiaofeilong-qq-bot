@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {CompatibleModel,conforms,parseStructuredContent} from './model-api.mjs';
+import {Agent2ApiModel} from './agent2api.mjs';
+import {runToolRounds,submitToolDefinition,toolRoundBudget,textReply, wireTools } from './tool-loop.mjs';
 
 const toolName='submit_qq_reply';
 const number=n=>Number.isFinite(n)&&n>=0?n:0;
@@ -29,7 +31,7 @@ export function deepseekEffort(settings,cfg) {
   return {thinking,effort:wanted==='max'||wanted==='ultra'?'max':wanted==='low'||wanted==='minimal'?'low':'high'};
 }
 
-/** SQLite/QQ history is the source, never inherited Codex Thread state. */
+
 export function deepseekMessages(cfg,question,history,context,buildPrompt) {
   const timeline=[],seen=new Set();
   for(const row of context.recentMessages||[]) {
@@ -50,8 +52,8 @@ export function deepseekMessages(cfg,question,history,context,buildPrompt) {
     }
   }
   const current=timeline.at(-1);
-  // The last QQ event is sent once, in the final request packet. Its source ID
-  // remains available for memory provenance and action proposals.
+
+
   if(current?.role==='user'&&current.text===question) {
     timeline.pop();packet.currentMessage=current;
     delete packet.question;
@@ -79,11 +81,11 @@ export function deepseekMessages(cfg,question,history,context,buildPrompt) {
   return messages;
 }
 
-/** Official DeepSeek protocol, isolated from unrelated compatible providers. */
+
 export class DeepSeekModel extends CompatibleModel {
   constructor(cfg,root,buildPrompt,options={}) {
-    // Keep the local panel/QQ gateway available while the operator fixes a
-    // missing key. Generation still fails closed before any API request.
+
+
     super({...cfg,llm:{...cfg.llm,apiBase:cfg.llm?.apiBase||'https://api.deepseek.com',allowAnonymous:true}},root,buildPrompt);
     if(this.endpoint.origin!=='https://api.deepseek.com')throw Error('DEEPSEEK_OFFICIAL_ENDPOINT_REQUIRED');
     this.endpoint=new URL('https://api.deepseek.com/beta/chat/completions');this.provider='deepseek';
@@ -114,6 +116,11 @@ export class DeepSeekModel extends CompatibleModel {
     const schema=JSON.parse(fs.readFileSync(path.join(this.root,'reply.schema.json'),'utf8'));
     const mode=deepseekEffort(settings,cfg);
     const maxTokens=Math.max(512,Math.min(Number(metadata.max_output_tokens)||32768,32768,Number(settings.maxTokens)||8192));
+
+
+    const extraTools=Array.isArray(context.toolCatalog?.exposed)?context.toolCatalog.exposed:[];
+    if(extraTools.length&&typeof this.onTool==='function')
+      return this.answerWithTools({cfg,question,history,context,schema,model,settings,mode,maxTokens,started,tools:extraTools});
     const payload={model,messages:deepseekMessages(cfg,question,history,context,this.buildPrompt),stream:false,
       thinking:{type:mode.thinking?'enabled':'disabled'},...(mode.thinking?{reasoning_effort:mode.effort}:{}),max_tokens:maxTokens,
       tools:[{type:'function',function:{name:toolName,description:'提交本轮候选回复、沉默判断和待宿主处理的结构化提议；本函数本身不执行任何外部动作。',strict:true,parameters:schema}}],
@@ -144,7 +151,17 @@ export class DeepSeekModel extends CompatibleModel {
         if(choice?.finish_reason==='length')throw Object.assign(Error('DEEPSEEK_OUTPUT_TRUNCATED'),{retryable:true});
         if(choice?.finish_reason==='content_filter')throw Error('DEEPSEEK_CONTENT_FILTERED');
         const calls=choice?.message?.tool_calls;
-        if(!Array.isArray(calls)||calls.length!==1||calls[0].function?.name!==toolName)throw Object.assign(Error('DEEPSEEK_REPLY_MISSING'),{retryable:true});
+        if(!Array.isArray(calls)||calls.length!==1||calls[0].function?.name!==toolName){
+
+          const prose=textReply(schema,choice?.message?.content);
+          if(prose){attempt.replySource='text';attempt.status='ok';attempt.ms=Date.now()-at;
+            return {...prose,usage:addUsage(attempts),provider:'deepseek',reportedModel:body.model,
+              estimatedCostUsd:attempts.reduce((sum,a)=>sum+(a.estimatedCostUsd||0),0),
+              diagnostics:{attempts,requestedEffort:settings.reasoningEffort??cfg.reasoningEffort,
+                effectiveEffort:mode.thinking?mode.effort:'none',replySource:'text'},
+              timing:{totalMs:Date.now()-started,turnStartMs:0}};}
+          throw Object.assign(Error('DEEPSEEK_REPLY_MISSING'),{retryable:true});
+        }
         let result;
         try{result=parseStructuredContent(calls[0].function.arguments);}catch{throw Object.assign(Error('DEEPSEEK_REPLY_JSON_INVALID'),{retryable:true});}
         if(!conforms(schema,result))throw Object.assign(Error('DEEPSEEK_REPLY_SCHEMA_INVALID'),{retryable:true});
@@ -159,8 +176,8 @@ export class DeepSeekModel extends CompatibleModel {
         attempt.ms=Date.now()-at;attempt.error=error.message;lastError=error;
         if(timedOut||!error.retryable||index===1)break;
         if(attempt.usage) {
-          // Retain the actual reasoning/tool messages only inside this repair
-          // request, as required by the thinking-mode tool protocol.
+
+
           const previous=body?.choices?.[0]?.message;
           if(previous) {
             payload.messages.push({role:'assistant',content:previous.content||'',reasoning_content:previous.reasoning_content||'',
@@ -177,9 +194,81 @@ export class DeepSeekModel extends CompatibleModel {
       estimatedCostUsd:attempts.reduce((sum,a)=>sum+(a.estimatedCostUsd||0),0),
       diagnostics:{attempts},retryHandled:true,rejectedBeforeGeneration:attempts.every(a=>!a.usage&&[400,401,402,403,404,422,429].includes(a.httpStatus))});
   }
+
+
+  async answerWithTools({cfg,question,history,context,schema,model,settings,mode,maxTokens,started,tools}) {
+    const attempts=[];
+    let reportedModel='',finishReason='';
+    const messages=deepseekMessages(cfg,question,history,context,this.buildPrompt);
+    const first=messages[0];
+    if(first?.role==='system')
+      first.content+='\n本轮你可以调用下列业务工具（'+tools.map(t=>t.name).join('、')+'）。'
+        +'需要外部事实或要动手时必须真的调用，不要只把“我去查一下”写进正文；'
+        +'资料取到后用 '+toolName+' 提交最终回复，它必须严格符合以下 JSON Schema：'+JSON.stringify(schema);
+    const deadline=started+Math.max(15000,Math.min(180000,Number(settings.timeoutSeconds||120)*1000));
+    const send=async transcript=>{
+      const payload={model,messages:transcript,stream:false,thinking:{type:mode.thinking?'enabled':'disabled'},
+        ...(mode.thinking?{reasoning_effort:mode.effort}:{}),max_tokens:maxTokens,
+        tools:[...wireTools(tools),submitToolDefinition(schema)],tool_choice:'auto'};
+      const at=Date.now(),input=JSON.stringify(payload);
+      const attempt={provider:'deepseek',model,effort:mode.thinking?mode.effort:'none',
+        protocol:'tool_loop',inputBytes:Buffer.byteLength(input),status:'failed'};
+      attempts.push(attempt);
+      try {
+        const response=await this.fetcher(this.endpoint,{method:'POST',redirect:'error',
+          headers:{'Content-Type':'application/json',Authorization:'Bearer '+this.key},
+          body:input,signal:AbortSignal.timeout(Math.max(1,deadline-Date.now()))});
+        attempt.httpStatus=response.status;
+        if(!response.ok) {
+          await response.body?.cancel();
+          throw Object.assign(Error(`DEEPSEEK_API_HTTP_${response.status}`),{rejectedBeforeGeneration:true});
+        }
+        const raw=await response.text();if(raw.length>4_000_000)throw Error('DEEPSEEK_RESPONSE_TOO_LARGE');
+        let body;try{body=JSON.parse(raw);}catch{throw Error('DEEPSEEK_RESPONSE_INVALID');}
+        const usage=deepseekUsage(body);
+        attempt.usage=usage;attempt.estimatedCostUsd=estimateDeepSeekUsd(usage,model,at);attempt.reportedModel=body.model;
+        const choice=body.choices?.[0];attempt.finishReason=choice?.finish_reason;
+        if(choice?.finish_reason==='length')throw Error('DEEPSEEK_OUTPUT_TRUNCATED');
+        if(choice?.finish_reason==='content_filter')throw Error('DEEPSEEK_CONTENT_FILTERED');
+        const message=choice?.message;
+        if(!message)throw Error('DEEPSEEK_RESPONSE_INVALID');
+        attempt.status='ok';attempt.ms=Date.now()-at;
+        reportedModel=body.model||reportedModel;finishReason=choice.finish_reason||finishReason;
+        return message;
+      }catch(cause) {
+        const timedOut=['TimeoutError','AbortError'].includes(cause?.name);
+        const error=timedOut?Object.assign(Error('DEEPSEEK_API_TIMEOUT'),{httpStatus:attempt.httpStatus}):cause;
+        attempt.ms=attempt.ms||Date.now()-at;attempt.error=error.message;
+        throw error;
+      }
+    };
+    const call=context._host?{chat:String(context._host.chat),epoch:context._host.epoch}
+      :{chat:String(context.chatKey||context._host?.chat||'')};
+    const run=await runToolRounds({messages,tools,submit:{name:toolName,schema},send,dispatch:this.onTool,
+      context,call,maxRounds:toolRoundBudget(context),model});
+    const usage=addUsage(attempts);
+    const estimatedCostUsd=attempts.reduce((sum,a)=>sum+(a.estimatedCostUsd||0),0);
+    const diagnostics={attempts,toolRounds:run.rounds,usedTools:run.usedTools,failures:run.failures,toolMode:true,
+      requestedEffort:settings.reasoningEffort??cfg.reasoningEffort,effectiveEffort:mode.thinking?mode.effort:'none'};
+    const proseReply=run.reply?null:textReply(schema,run.message?.content);
+    if(!run.reply&&proseReply){diagnostics.replySource='text';
+      return {...proseReply,usage,provider:'deepseek',reportedModel,estimatedCostUsd,finishReason,diagnostics,
+        timing:{totalMs:Date.now()-started,turnStartMs:0}};}
+    if(!run.reply)throw Object.assign(
+      Error(run.stopped==='exhausted'?'DEEPSEEK_TOOL_ROUNDS_EXCEEDED':'DEEPSEEK_REPLY_MISSING'),
+      {usage,provider:'deepseek',reportedModel,estimatedCostUsd,diagnostics,retryHandled:true});
+    return {...run.reply,usage,provider:'deepseek',reportedModel,estimatedCostUsd,finishReason,diagnostics,
+      timing:{totalMs:Date.now()-started,turnStartMs:0}};
+  }
+}
+
+
+export function isApiBackend(cfg) {
+  return ['openai_compatible', 'agent2api'].includes(cfg.llm?.type);
 }
 
 export function createApiModel(cfg,root,buildPrompt,options) {
+  if(cfg.llm?.type==='agent2api')return new Agent2ApiModel(cfg,root,buildPrompt,options);
   let official=false;try{official=new URL(cfg.llm?.apiBase||'').hostname==='api.deepseek.com';}catch{}
   return official?new DeepSeekModel(cfg,root,buildPrompt,options):new CompatibleModel(cfg,root,buildPrompt);
 }

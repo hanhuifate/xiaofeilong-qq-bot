@@ -13,3 +13,15 @@
 /.venv/
 **/__pycache__/
 *.pyc
+/.env
+/.env.*
+!/.env.example
+/*.local.json
+/*.private.json
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+*.pem
+*.key

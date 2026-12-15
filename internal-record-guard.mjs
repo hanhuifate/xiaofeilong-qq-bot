@@ -1,3 +1,4 @@
+
 function isRecord(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const {id, role, text} = value;

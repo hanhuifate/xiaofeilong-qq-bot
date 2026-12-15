@@ -1,4 +1,4 @@
-/** Preserve the actual requester and quote boundary when batching QQ events. */
+
 export function aggregateJobs(jobs,maxChars=6000) {
   const groups=[];
   for(const job of jobs) {

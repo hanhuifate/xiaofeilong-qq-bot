@@ -31,7 +31,8 @@
               "episodic",
               "longterm",
               "correction",
-              "preference"
+              "preference",
+              "boundary"
             ]
           },
           "userId": {
@@ -44,7 +45,24 @@
             "type": "string"
           },
           "importance": {
-            "type": "integer"
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "confidence": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "sourceKind": {
+            "type": "string",
+            "enum": [
+              "self",
+              "third_party",
+              "joke",
+              "inference",
+              "external"
+            ]
           },
           "expiresDays": {
             "type": "integer"
@@ -65,6 +83,8 @@
           "key",
           "text",
           "importance",
+          "confidence",
+          "sourceKind",
           "expiresDays",
           "sensitive",
           "sourceIds"
@@ -320,9 +340,55 @@
         "addsNewInformation"
       ],
       "additionalProperties": false
-    }
+    },
+    "videoStudio": {
+      "type": "object",
+      "properties": {
+        "operation": {
+          "type": "string",
+          "enum": [
+            "none",
+            "propose",
+            "status",
+            "cancel"
+          ]
+        },
+        "idea": {
+          "type": "string"
+        },
+        "materials": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "vibe",
+              "sing",
+              "gallery",
+              "draw",
+              "frame"
+            ]
+          }
+        },
+        "durationSec": {
+          "type": "integer"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "operation",
+        "idea",
+        "materials",
+        "durationSec",
+        "title"
+      ],
+      "additionalProperties": false
+    },
+    "mood":{"type":"object","properties":{"label":{"type":"string","enum":["平静","开心","好奇","兴奋","黏人","受挫","烦躁","得意","担心","累"]},"intensity":{"type":"integer","minimum":0,"maximum":100},"reason":{"type":"string"}},"required":["label","intensity","reason"],"additionalProperties":false}
   },
   "required": [
+    "mood",
     "shouldReply",
     "text",
     "imageId",
@@ -339,7 +405,8 @@
     "doubaoImage",
     "browserAction",
     "wakePlan",
-    "replyAssessment"
+    "replyAssessment",
+    "videoStudio"
   ],
   "additionalProperties": false
 }

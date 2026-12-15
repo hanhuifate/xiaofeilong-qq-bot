@@ -1,0 +1,72 @@
+{
+  "botQQ": "REPLACE_WITH_YOUR_QQ_ID",
+  "groups": [
+    "REPLACE_WITH_ALLOWED_GROUP_ID"
+  ],
+  "onebotUrl": "ws://127.0.0.1:3001",
+  "onebotToken": "",
+  "model": "",
+  "maxQuestionChars": 5000,
+  "maxReplyChars": 1200,
+  "maxQueue": 8,
+  "cooldownSeconds": 2,
+  "historyTurns": 6,
+  "historyTtlMinutes": 60,
+  "replyEveryMessage": false,
+  "allChats": false,
+  "framework": {
+    "enabled": false
+  },
+  "social": {
+    "enabled": false
+  },
+  "memory": {
+    "enabled": false,
+    "embedding": {
+      "enabled": false
+    }
+  },
+  "moderation": {
+    "enabled": false
+  },
+  "media": {
+    "enabled": false
+  },
+  "speech": {
+    "enabled": false
+  },
+  "voiceOutput": {
+    "enabled": false
+  },
+  "bili": {
+    "autonomy": {
+      "enabled": false
+    }
+  },
+  "imageGeneration": {
+    "enabled": false
+  },
+  "browser": {
+    "enabled": false
+  },
+  "performance": {
+    "studio": {
+      "enabled": false,
+      "proposeEnabled": false
+    },
+    "outreach": {
+      "enabled": false
+    }
+  },
+  "qzone": {
+    "enabled": false,
+    "commentSyncEnabled": false
+  },
+  "viewer": {
+    "enabled": false
+  },
+  "capabilities": {
+    "webSearchAllChats": false,
+    "webSearchAllGroups": false
+  }
+}

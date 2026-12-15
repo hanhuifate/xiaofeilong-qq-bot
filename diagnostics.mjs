@@ -3,7 +3,7 @@ import {randomUUID} from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs';
 
-/** Buffered metadata only. No prompts, QQ text, API keys, or extra model calls. */
+
 export class ModelDiagnostics {
   constructor(file,options={}) {
     fs.mkdirSync(path.dirname(file),{recursive:true});
@@ -17,24 +17,35 @@ export class ModelDiagnostics {
   }
   record(row) {
     if(this.buffer.length>=1000)this.buffer.shift();
-    // Whitelist fields; callers cannot accidentally persist a prompt/body.
-    const {provider,model,status,ms,error,usage,inputBytes,attempts,estimatedCostUsd,route,effort}=row;
+
+    const {provider,model,status,ms,error,usage,inputBytes,attempts,estimatedCostUsd,route,effort,contextBudget}=row;
     this.buffer.push({id:randomUUID(),at:Date.now(),provider,model,status,ms:Math.max(0,Math.round(ms||0)),
-      data:{error:error?String(error).replace(/[^A-Z0-9_]/g,'').slice(0,100):undefined,usage,inputBytes,attempts,estimatedCostUsd,route,effort}});
+      data:{error:error?String(error).replace(/[^A-Z0-9_]/g,'').slice(0,100):undefined,usage,inputBytes,attempts,estimatedCostUsd,route,effort,
+
+
+        contextBudget:contextBudget ? {...Object.fromEntries(['contextWindow','limit','beforeEstimate','afterEstimate','shortened']
+          .filter(k=>Number.isFinite(contextBudget[k])).map(k=>[k,contextBudget[k]])),
+          ...(contextBudget.source?{source:contextBudget.source}:{}),
+          ...(contextBudget.windowSource?{windowSource:contextBudget.windowSource}:{}),
+          ...(typeof contextBudget.routerMatched==='boolean'?{routerMatched:contextBudget.routerMatched}:{}),
+          ...(contextBudget.autoCompact!=null?{autoCompact:contextBudget.autoCompact}:{}),
+          ...(contextBudget.ratio!=null?{ratio:contextBudget.ratio}:{})} : undefined}});
   }
   wrap(answer) {
     const wrapped=async(cfg,question,history,context={})=>{
-      const at=Date.now(),provider=cfg.llm?.apiBase?.includes('api.deepseek.com')?'deepseek':cfg.llm?.type==='openai_compatible'?'compatible':'codex';
+      const at=Date.now(),provider=cfg.llm?.apiBase?.includes('api.deepseek.com')?'deepseek':cfg.llm?.type==='agent2api'?'agent2api':cfg.llm?.type==='openai_compatible'?'compatible':'codex';
       const base={provider,model:cfg.llm?.model||cfg.model,route:context.mode==='ambient'?'social':context.webSearchAllowed?'web':'chat'};
       try {
         const result=await answer(cfg,question,history,context);
         this.record({...base,status:'ok',ms:Date.now()-at,usage:result.usage,estimatedCostUsd:result.estimatedCostUsd,
           effort:result.diagnostics?.effectiveEffort??cfg.reasoningEffort,
+          contextBudget:result.diagnostics?.contextBudget,
           inputBytes:result.diagnostics?.attempts?.[0]?.inputBytes??result.diagnostics?.inputBytes,attempts:result.diagnostics?.attempts});
         return result;
       }catch(error) {
         this.record({...base,status:'failed',ms:Date.now()-at,error:error.message,usage:error.usage,estimatedCostUsd:error.estimatedCostUsd,
           effort:error.diagnostics?.attempts?.at(-1)?.effort??cfg.reasoningEffort,
+          contextBudget:error.contextBudget,
           inputBytes:error.diagnostics?.attempts?.[0]?.inputBytes,attempts:error.diagnostics?.attempts});
         throw error;
       }

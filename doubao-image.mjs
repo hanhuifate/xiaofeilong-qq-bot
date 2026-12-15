@@ -87,10 +87,10 @@ export class DoubaoImageService {
     try {
       return resultData(await this.request({ jsonrpc: '2.0', id: ++this.nextId, method: 'tools/call', params: { name, arguments: arguments_ } }));
     } catch (error) {
-      // A restarted local bridge invalidates the streamable-HTTP session once.
+
       this.session = '';
-      // A missing MCP session is rejected before dispatch and can be recreated.
-      // Never re-submit generation after an ambiguous network/HTTP failure.
+
+
       if (name==='doubao_generate'&&error.httpStatus!==404) throw new Error('DOUBAO_SUBMISSION_UNCERTAIN');
       if (error.message !== 'DOUBAO_SERVICE_UNAVAILABLE') throw error;
       await this.connect();
